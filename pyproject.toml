@@ -1,0 +1,21 @@
+[project]
+name = "fourier"
+version = "0.1.0"
+description = "The radix-2 FFT in pure Python, C and Verilog, with a benchmark comparing them."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+# NumPy is only the reference implementation in the tests.
+dev = ["pytest>=8", "numpy>=1.24"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
