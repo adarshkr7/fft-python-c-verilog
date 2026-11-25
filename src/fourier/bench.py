@@ -4,9 +4,12 @@
     python -m fourier.bench --clock-mhz 50       # use a fixed clock instead (no nextpnr needed)
     python -m fourier.bench --out results/benchmark.md
 
-* Python and C are timed on this machine (C is timed inside C, without call overhead).
-* Two FPGA variants of the core are measured: "base" (2 clocks per butterfly) and
-  "pipelined" (a register after the multipliers: 3 clocks per butterfly, faster clock).
+* Python and C are timed on this machine (C is timed inside C, without call overhead),
+  best of a few rounds, before any FPGA tool runs.
+* Five FPGA variants of the core are measured (see fourier.hardware.VARIANTS):
+  "base" (2 clocks per butterfly), "pipelined" (a register after the multipliers:
+  3 clocks per butterfly, faster clock), and "banked", "banked-2x", "banked-4x"
+  (2P memory banks and a pipeline that starts P = 1, 2 or 4 butterflies every clock).
 * FPGA latency = clock cycles / clock frequency.
   - Cycles come from simulating the Verilog in Icarus Verilog (checked against the closed form).
   - The clock is the maximum frequency nextpnr achieves after placing and routing the design
@@ -28,7 +31,7 @@ from . import fixed_point as fx
 from .fft import fft as py_fft
 
 PNR_SEEDS = (1, 2, 3)
-VARIANTS = {"base": False, "pipelined": True}
+VARIANTS = hardware.VARIANTS
 
 
 def _signal(n: int) -> list[complex]:
@@ -61,8 +64,8 @@ def time_c(x: list[complex], budget: float = 0.2) -> float:
         reps *= 4
 
 
-def measured_fmax(log_n: int, pipeline: bool) -> float:
-    return max(hardware.place_and_route(log_n, seed=s, pipeline=pipeline).fmax_mhz for s in PNR_SEEDS)
+def measured_fmax(log_n: int, variant: str) -> float:
+    return max(hardware.place_and_route(log_n, seed=s, variant=variant).fmax_mhz for s in PNR_SEEDS)
 
 
 def _format_time(seconds: float) -> str:
@@ -87,6 +90,11 @@ class Fpga:
         return self.cycles.compute / (self.clock_mhz * 1e6)
 
     @property
+    def t_frame(self) -> float:
+        """Load + compute + unload: one sample in and one out per clock."""
+        return self.cycles.total / (self.clock_mhz * 1e6)
+
+    @property
     def ns_per_butterfly(self) -> float:
         n = self.cycles.load
         return self.t_compute * 1e9 / ((n // 2) * (n.bit_length() - 1))
@@ -100,20 +108,45 @@ class Row:
     fpga: dict[str, Fpga] = field(default_factory=dict)
 
 
+CPU_ROUNDS = 10
+
+
+def time_cpu(sizes: list[int]) -> dict[int, tuple[float, float]]:
+    """Best Python and C time per size, over several interleaved rounds.
+
+    Runs before any FPGA tool: minutes of place-and-route heat the machine up, and a
+    throttled CPU would otherwise make the C column look slower than it is.
+    """
+    best = {n: (float("inf"), float("inf")) for n in sizes}
+    for _ in range(CPU_ROUNDS):
+        for n in sizes:
+            x = _signal(n)
+            t_py, t_c = best[n]
+            best[n] = (min(t_py, time_python(x)), min(t_c, time_c(x)))
+    return best
+
+
 def run(min_log_n: int, max_log_n: int, clock_mhz: float | None, synth: bool) -> str:
     rows: list[Row] = []
-    for log_n in range(min_log_n, max_log_n + 1):
+    log_ns = range(min_log_n, max_log_n + 1)
+    cpu = time_cpu([1 << log_n for log_n in log_ns])
+    for log_n in log_ns:
         n = 1 << log_n
         x = _signal(n)
-        row = Row(n, time_python(x), time_c(x))
-        for name, pipeline in VARIANTS.items():
-            sim = hardware.simulate([fx.to_fixed(x)], log_n, pipeline=pipeline)
+        row = Row(n, *cpu[n])
+        for name in VARIANTS:
+            sim = hardware.simulate([fx.to_fixed(x)], log_n, name)
             if sim.frames[0] != fx.fft_fixed(fx.to_fixed(x)):
                 raise RuntimeError(f"N={n} {name}: simulation is not bit-exact")
-            if sim.cycles_per_frame != hardware.expected_cycles(log_n, pipeline):
+            if sim.cycles_per_frame != hardware.expected_cycles(log_n, name):
                 raise RuntimeError(f"N={n} {name}: simulated cycles {sim.cycles_per_frame} != closed form")
-            clock = clock_mhz if clock_mhz is not None else measured_fmax(log_n, pipeline)
-            res = hardware.synthesize(log_n, pipeline=pipeline).summary() if synth else None
+            clock = clock_mhz if clock_mhz is not None else measured_fmax(log_n, name)
+            res = None
+            if synth:
+                synthesized = hardware.synthesize(log_n, variant=name)
+                if synthesized.uncounted():
+                    raise RuntimeError(f"N={n} {name}: uncounted cells {synthesized.uncounted()}")
+                res = synthesized.summary()
             row.fpga[name] = Fpga(sim.cycles_per_frame, clock, res)
         rows.append(row)
         fpga = ", ".join(f"{k} {_format_time(v.t_compute)} @ {v.clock_mhz:.1f} MHz" for k, v in row.fpga.items())
@@ -125,13 +158,21 @@ def run(min_log_n: int, max_log_n: int, clock_mhz: float | None, synth: bool) ->
                       f"(Lattice LFE5U-25F, speed grade 6, best of {len(PNR_SEEDS)} seeds)")
     else:
         clock_note = f"FPGA clock = assumed {clock_mhz:g} MHz"
+    labels = {"base": "base", "pipelined": "pipelined", "banked": "banked ×1",
+              "banked-2x": "banked ×2", "banked-4x": "banked ×4"}
+    clocks = {"base": "2 clocks", "pipelined": "3 clocks", "banked": "1 clock",
+              "banked-2x": "1/2 clock", "banked-4x": "1/4 clock"}
+    names = list(VARIANTS)
+    fpga_heads = " | ".join(f"FPGA {labels[k]}" for k in names)
+    align = "|".join(["---:"] * len(names))
+
     lines = [
         "### Latency per FFT",
         "",
-        clock_note + ". FPGA times are the compute phase only (data already in block RAM).",
+        clock_note + ". FPGA times are the compute phase only (data already in the core's memory).",
         "",
-        "| N | Python | C (-O2) | FPGA base | FPGA pipelined | C vs Python | best FPGA vs C |",
-        "|---:|---:|---:|---:|---:|---:|---:|",
+        f"| N | Python | C (-O2) | {fpga_heads} | C vs Python | best FPGA vs C |",
+        f"|---:|---:|---:|{align}|---:|---:|",
     ]
     for r in rows:
         best = min(r.fpga.values(), key=lambda f: f.t_compute)
@@ -141,39 +182,58 @@ def run(min_log_n: int, max_log_n: int, clock_mhz: float | None, synth: bool) ->
 
     lines += [
         "",
+        "### Full frame: load + compute + unload",
+        "",
+        "Every core takes one sample in and gives one out per clock, so loading and unloading",
+        "cost 2N + 1 clocks whatever the core. C's time is the FFT alone, as above.",
+        "",
+        f"| N | C (-O2) | {fpga_heads} |",
+        f"|---:|---:|{align}|",
+    ]
+    for r in rows:
+        cells = [f"{_format_time(f.t_frame)} ({100 * f.cycles.compute / f.cycles.total:.0f}% compute)"
+                 for f in r.fpga.values()]
+        lines.append(f"| {r.n} | {_format_time(r.t_c)} | {' | '.join(cells)} |")
+
+    lines += [
+        "",
         "### Time per butterfly",
         "",
-        "| N | C | FPGA base (2 clocks) | FPGA pipelined (3 clocks) |",
-        "|---:|---:|---:|---:|",
+        "| N | C | " + " | ".join(f"FPGA {labels[k]} ({clocks[k]})" for k in names) + " |",
+        f"|---:|---:|{align}|",
     ]
     for r in rows:
         c_ns = r.t_c * 1e9 / ((r.n // 2) * (r.n.bit_length() - 1))
-        lines.append(f"| {r.n} | {c_ns:.2f} ns | {r.fpga['base'].ns_per_butterfly:.1f} ns "
-                     f"| {r.fpga['pipelined'].ns_per_butterfly:.1f} ns |")
+        fpga_ns = " | ".join(f"{f.ns_per_butterfly:.1f} ns" for f in r.fpga.values())
+        lines.append(f"| {r.n} | {c_ns:.2f} ns | {fpga_ns} |")
 
     lines += [
         "",
         "### FPGA clock cycles (from Icarus Verilog simulation)",
         "",
-        "| N | load | compute (base) | compute (pipelined) | unload |",
-        "|---:|---:|---:|---:|---:|",
+        "| N | load | " + " | ".join(f"compute ({labels[k]})" for k in names) + " | unload |",
+        f"|---:|---:|{align}|---:|",
     ]
     for r in rows:
-        b, p = r.fpga["base"].cycles, r.fpga["pipelined"].cycles
-        lines.append(f"| {r.n} | {b.load} | {b.compute} | {p.compute} | {b.unload} |")
+        load, unload = r.fpga["base"].cycles.load, r.fpga["base"].cycles.unload
+        compute = " | ".join(str(f.cycles.compute) for f in r.fpga.values())
+        lines.append(f"| {r.n} | {load} | {compute} | {unload} |")
 
     if synth:
         lines += [
             "",
-            "### FPGA resources (Yosys, Lattice ECP5): base / pipelined",
+            "### FPGA resources (Yosys, Lattice ECP5)",
             "",
-            "| N | LUTs | flip-flops | block RAM (18 Kbit) | DSP multipliers |",
-            "|---:|---:|---:|---:|---:|",
+            "An LFE5U-25F has 24,288 LUTs, 24,288 flip-flops, 56 block RAMs and 28 multipliers.",
+            "",
+            "| N | core | LUTs | flip-flops | block RAM (18 Kbit) | DSP multipliers |",
+            "|---:|---|---:|---:|---:|---:|",
         ]
         for r in rows:
-            b, p = r.fpga["base"].resources, r.fpga["pipelined"].resources
-            lines.append(f"| {r.n} | {b['LUTs']} / {p['LUTs']} | {b['flip-flops']} / {p['flip-flops']} "
-                         f"| {b['block RAM']} / {p['block RAM']} | {b['DSP multipliers']} / {p['DSP multipliers']} |")
+            for name, f in r.fpga.items():
+                res = f.resources
+                lines.append(f"| {r.n} | {labels[name]} | {res['LUTs']} | {res['flip-flops']} "
+                             f"| {res['block RAM']} | {res['DSP multipliers']} |")
     return "\n".join(lines) + "\n"
 
 

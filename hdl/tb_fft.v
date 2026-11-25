@@ -1,4 +1,4 @@
-// Testbench for fft_core, driven by fourier.hardware.simulate().
+// Testbench for fft_core / fft_core_banked, driven by fourier.hardware.simulate().
 //
 // Reads  input.hex   FRAMES * N packed samples {re[15:0], im[15:0]}
 // Writes output.hex  FRAMES * N packed results, natural order
@@ -10,6 +10,8 @@ module tb_fft;
     parameter LOGN = 10;
     parameter FRAMES = 1;
     parameter PIPELINE = 0;
+    parameter DRAIN = 5;
+    parameter LOGP = 0;
     localparam N = 1 << LOGN;
     localparam TOTAL = N * FRAMES;
 
@@ -22,7 +24,12 @@ module tb_fft;
     wire              in_ready, out_valid, done;
     wire signed [15:0] out_re, out_im;
 
+    // Compile with -DBANKED to test fft_core_banked instead of fft_core.
+`ifdef BANKED
+    fft_core_banked #(.LOGN(LOGN), .LOGP(LOGP), .DRAIN(DRAIN)) dut (
+`else
     fft_core #(.LOGN(LOGN), .PIPELINE(PIPELINE)) dut (
+`endif
         .clk(clk), .rst(rst),
         .in_valid(in_valid), .in_re(in_re), .in_im(in_im), .in_ready(in_ready),
         .out_valid(out_valid), .out_re(out_re), .out_im(out_im), .done(done)

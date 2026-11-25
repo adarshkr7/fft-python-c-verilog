@@ -12,6 +12,9 @@
 //               belong to the b and w presented one clock earlier, while a is
 //               used as it is now. fft_core holds its operands steady for both
 //               clocks, so this needs no other change.
+// PIPELINE = 2: additionally registers the rounded product t = b*w, so the
+//               outputs belong to the b and w presented two clocks earlier (a is
+//               still used as it is now). Used by fft_core_banked.
 `default_nettype none
 
 module butterfly #(
@@ -62,8 +65,24 @@ module butterfly #(
     wire signed [2*W:0] sum_i = p_ri + p_ir + (1 <<< (FRAC - 1));
 
     // Back to Q1.15 scale. |t| can slightly exceed 1.0, so keep 3 guard bits.
-    wire signed [W+2:0] tr = sum_r >>> FRAC;
-    wire signed [W+2:0] ti = sum_i >>> FRAC;
+    wire signed [W+2:0] tr_c = sum_r >>> FRAC;
+    wire signed [W+2:0] ti_c = sum_i >>> FRAC;
+
+    wire signed [W+2:0] tr, ti;
+    generate
+        if (PIPELINE >= 2) begin : g_pipe_t
+            reg signed [W+2:0] r_tr, r_ti;
+            always @(posedge clk) begin
+                r_tr <= tr_c;
+                r_ti <= ti_c;
+            end
+            assign tr = r_tr;
+            assign ti = r_ti;
+        end else begin : g_comb_t
+            assign tr = tr_c;
+            assign ti = ti_c;
+        end
+    endgenerate
 
     wire signed [W+2:0] sr = (ar + tr + 1) >>> 1;
     wire signed [W+2:0] si = (ai + ti + 1) >>> 1;
